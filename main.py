@@ -1,33 +1,29 @@
-"""BTC Ledger v3 asymmetric-upside deterministic trading bot (ETH, SOL, RAY vs BTC).
+"""BTC Ledger v4 super-hybrid deterministic trading bot (ETH, SOL, RAY vs BTC).
 
 Speaks agent-fun/btc-ledger/v1 newline-delimited JSON on stdin/stdout.
 Pure Python 3 standard library, zero randomness, exact integer ledger mirror.
 
-Key upgrades over v2 robust baseline (strictly causal, zero lookahead):
-1. Exposure- & trend-aware deep-profit trailing stop:
-   - Under Score = floor(Final_BTC * (1 - Worst_DD)), a routine 1.5%-2.5% pullback
-     on a modest single-asset position (total invested weight <= 45%) creates tiny
-     portfolio DD (~0.5%-0.9%), whereas tightening the trail to 1.1%-2.0% at +5%
-     gain prematurely exits +15%..+30% 72h alt breakouts.
-   - When total invested weight <= 45%, medium-term trend remains intact
-     (ema_mid > ema_slow), and peak_gain >= +4.0%, widen the trail to 4.8*sigma
-     (clamped 1.9%-3.8%) to ride genuine multi-day breakouts.
-   - When heavy correlated exposure (>45% across 2 assets) is open OR medium-term
-     trend breaks (ema_mid <= ema_slow), keep the tight 2.6*sigma peak-protecting
-     trail so peak-to-trough drawdown stays tightly bounded.
-2. Elite single-leader conviction sizing:
-   - When only one asset is trending (broad_confirm < 2, so total exposure stays
-     bounded to a single asset with no correlated-pair double-bet risk) AND its
-     36-bar (9h) OLS trend is exceptionally linear and strong (r2_36 >= 0.76,
-     z36 >= 2.7, zero consecutive losses, current DD < 0.5%), unlock 1.65x single-
-     asset risk budget up to a 44% single-position cap instead of throttling it
-     to a 20%-30% pilot.
-3. Preserves all v2 downside/tail protections unchanged:
-   - Multi-horizon OLS log-price trend ranking (20/36/48-bar R^2-weighted drift),
-   - Cushion-gated correlation-aware 2nd-asset unlocking,
-   - Volatility-scaled hard stop (4.6*sigma, 1.4%-2.8%) and breakeven lock (+1.8%),
-   - Late-window entry cutoff (step 262) and triple-gap-safe compliance safeguard
-     starting at step 284.
+Cleanly fuses two orthogonal, strictly causal feature sets on top of the v2 robust base:
+1. From V3 Asymmetric (`entry/main.py`):
+   - Exposure- & trend-aware deep-profit trailing stop: when total invested weight <= 45%,
+     medium-term trend is intact (ema_mid > ema_slow), and peak_gain >= +4.0%, widen trail
+     to 4.8*sigma (clamped 1.9%-3.8%) to ride multi-day breakouts.
+   - Elite single-leader conviction sizing: when only 1 asset individually confirms
+     (raw_broad_confirm < 2) and its 36-bar (9h) OLS trend is exceptionally linear and strong
+     (r2_36 >= 0.76, z36 >= 2.7, zero consec_losses, DD < 0.5%), unlock 1.65x risk budget
+     up to a 44% single-position cap.
+2. From V3 Hybrid (`cand_v3_hybrid/main.py`), cleanly interaction-scoped:
+   - Live equal-weighted Alt-Basket Factor Index with strict broad-bull promotion
+     (z20 >= 2.2, R^2 >= 0.70, 1H ER >= 0.60, >=1 confirming asset) gated by 3H CLV >= 0.15;
+     basket-promoted single-confirming entries remain leader-only (rank == 0) and preserve
+     single-asset risk-budget/elite-single discipline until >=2 individual assets confirm.
+   - Steep Alt-Basket Rollover Stop Tightening (0.55x when basket r8 < -max(0.9%, 2.6*sig),
+     r4 < -max(0.3%, 1.1*sig), and peak_gain >= +1.2%), confirmed by held-asset rollover
+     (r4 < 0 and ema_fast < ema_mid) and never overriding V3's deep-profit single-asset
+     wide trail.
+   - 1H Kaufman Efficiency Ratio + 3H CLV Curved-Trend Complement allowing accelerating
+     non-linear trends (slightly lower linear R^2: >=0.54/0.58) when 1H ER (>=0.68/0.62)
+     and 3H CLV (>=0.10) confirm.
 """
 
 import json
@@ -404,26 +400,49 @@ def compute_metrics(st: AssetState) -> dict[str, float]:
             "dpos144": 0.0,
             "ema_ok": 0.0,
             "sig": sig,
+            "er1h_5": 0.0,
+            "er1h_9": 0.0,
+            "clv_1h": 0.0,
         }
+    lc = st.log_c
     r4 = st.ret_n(4)
     r8 = st.ret_n(8)
     r20 = st.ret_n(20)
     z20 = r20 / (sig * math.sqrt(20.0))
-    sl20, r2_20 = ols_slope_r2(st.log_c[-21:])
+    sl20, r2_20 = ols_slope_r2(lc[-21:])
+
+    # 1H (4-bar) Kaufman Efficiency Ratio over 5h
+    h5_rets = [lc[-1 - 4 * i] - lc[-5 - 4 * i] for i in range(5)]
+    h5_path = sum(abs(x) for x in h5_rets)
+    er1h_5 = r20 / h5_path if h5_path > 1e-12 else 0.0
+
+    # 3H aggregated Close Location Value (buying pressure near highs)
+    clv_1h_sum = 0.0
+    for i in range(3):
+        sl_hi = max(st.highs[-4 * (i + 1) : (-4 * i if i > 0 else None)])
+        sl_lo = min(st.lows[-4 * (i + 1) : (-4 * i if i > 0 else None)])
+        sl_c = st.closes[-1 - 4 * i]
+        if sl_hi > sl_lo:
+            clv_1h_sum += (2.0 * sl_c - sl_hi - sl_lo) / float(sl_hi - sl_lo)
+    clv_1h = clv_1h_sum / 3.0
 
     if n >= 37:
         r36 = st.ret_n(36)
         z36 = r36 / (sig * math.sqrt(36.0))
-        sl36, r2_36 = ols_slope_r2(st.log_c[-37:])
+        sl36, r2_36 = ols_slope_r2(lc[-37:])
+        h9_rets = [lc[-1 - 4 * i] - lc[-5 - 4 * i] for i in range(9)]
+        h9_path = sum(abs(x) for x in h9_rets)
+        er1h_9 = r36 / h9_path if h9_path > 1e-12 else 0.0
     else:
         r36 = 0.0
         z36 = 0.0
         sl36, r2_36 = (0.0, 0.0)
+        er1h_9 = 0.0
 
     if n >= 49:
         r48 = st.ret_n(48)
         z48 = r48 / (sig * math.sqrt(48.0))
-        sl48, r2_48 = ols_slope_r2(st.log_c[-49:])
+        sl48, r2_48 = ols_slope_r2(lc[-49:])
     else:
         z48 = 0.0
         sl48, r2_48 = (0.0, 0.0)
@@ -459,12 +478,79 @@ def compute_metrics(st: AssetState) -> dict[str, float]:
         "dpos144": dpos144,
         "ema_ok": ema_ok,
         "sig": sig,
+        "er1h_5": er1h_5,
+        "er1h_9": er1h_9,
+        "clv_1h": clv_1h,
     }
 
 
 class Bot:
     def __init__(self) -> None:
         self.ledger = LedgerMirror()
+        self.basket_log: list[float] = []
+        self.basket_step: int = -1
+        self.asset_p0: dict[str, float] = {}
+
+    def _update_basket(self, lm: LedgerMirror) -> None:
+        if lm.step_idx == self.basket_step:
+            return
+        vals: list[float] = []
+        for a, st in lm.assets.items():
+            if st.log_c:
+                if a not in self.asset_p0:
+                    self.asset_p0[a] = st.log_c[0]
+                vals.append(st.log_c[-1] - self.asset_p0[a])
+        if vals:
+            self.basket_log.append(sum(vals) / len(vals))
+            self.basket_step = lm.step_idx
+
+    def _basket_metrics_live(self, lm: LedgerMirror) -> dict[str, float]:
+        vals: list[float] = []
+        for a, st in lm.assets.items():
+            if st.log_c:
+                if a not in self.asset_p0:
+                    self.asset_p0[a] = st.log_c[0]
+                vals.append(st.log_c[-1] - self.asset_p0[a])
+        bl = self.basket_log + ([sum(vals) / len(vals)] if vals else [])
+        n = len(bl)
+        if n < 21:
+            return {
+                "ready": 0.0,
+                "sig": 0.003,
+                "r4": 0.0,
+                "r8": 0.0,
+                "r20": 0.0,
+                "z20": 0.0,
+                "r2_20": 0.0,
+                "er1h_5": 0.0,
+            }
+        rets = [bl[i] - bl[i - 1] for i in range(max(1, n - 48), n)]
+        rms = math.sqrt(sum(r * r for r in rets) / len(rets))
+        abs_s = sorted(abs(r) for r in rets)
+        mid = len(abs_s) // 2
+        mad = abs_s[mid] if len(abs_s) % 2 == 1 else 0.5 * (abs_s[mid - 1] + abs_s[mid])
+        sig = max(0.0015, min(0.025, max(1.4826 * mad, 0.85 * rms)))
+
+        r4 = bl[-1] - bl[-5]
+        r8 = bl[-1] - bl[-9]
+        r20 = bl[-1] - bl[-21]
+        z20 = r20 / (sig * math.sqrt(20.0))
+        _, r2_20 = ols_slope_r2(bl[-21:])
+
+        h5 = [bl[-1 - 4 * i] - bl[-5 - 4 * i] for i in range(5)]
+        p5 = sum(abs(x) for x in h5)
+        er1h_5 = r20 / p5 if p5 > 1e-12 else 0.0
+
+        return {
+            "ready": 1.0,
+            "sig": sig,
+            "r4": r4,
+            "r8": r8,
+            "r20": r20,
+            "z20": z20,
+            "r2_20": r2_20,
+            "er1h_5": er1h_5,
+        }
 
     def decide_line(self, line: str) -> dict:
         try:
@@ -487,6 +573,8 @@ class Bot:
 
         lm = self.ledger
         if t != lm.cur_t:
+            if lm.cur_t != -1:
+                self._update_basket(lm)
             lm.on_new_step(t)
 
         lm.settle_asset_open(asset, o)
@@ -518,6 +606,7 @@ class Bot:
                     lm.compliance_entry = asset
                     return lm.record_decision(asset, "buy", 20, cl)
 
+        bm = self._basket_metrics_live(lm)
         m = compute_metrics(st)
         sig = st.risk_sigma()
         dd = lm.current_drawdown()
@@ -528,17 +617,34 @@ class Bot:
         all_scores: list[tuple[float, str]] = []
         broad_confirm = 0
         for oa, ost in lm.assets.items():
-            om = compute_metrics(ost)
+            om = compute_metrics(ost) if oa != asset else m
             all_scores.append((om["score"], oa))
             hi_tol = max(0.006, 1.8 * om["sig"])
+            r2_ok = om["r2_20"] >= 0.56 or (om["r2_20"] >= 0.48 and om["er1h_5"] >= 0.66)
             if (
                 om["sl20"] > 0
                 and om["z20"] >= 1.80
-                and om["r2_20"] >= 0.56
+                and r2_ok
                 and om["dist80"] <= hi_tol
                 and om["ema_ok"] > 0.5
             ):
                 broad_confirm += 1
+
+        raw_broad_confirm = broad_confirm
+
+        # Strict alt-basket broad-bull promotion (confirmed by >=1 asset & clean basket trend)
+        basket_promoted = False
+        if (
+            broad_confirm >= 1
+            and bm["ready"] > 0.5
+            and bm["z20"] >= 2.2
+            and bm["r2_20"] >= 0.70
+            and bm["er1h_5"] >= 0.60
+        ):
+            if broad_confirm < 2:
+                basket_promoted = True
+            broad_confirm = max(broad_confirm, 2)
+
         all_scores.sort(reverse=True)
         rank = next((i for i, (_, a) in enumerate(all_scores) if a == asset), 2)
         best_other_score = max((sc for sc, a in all_scores if a != asset), default=-9.0)
@@ -551,9 +657,11 @@ class Bot:
             bars_held = lm.step_idx - st.entry_step
 
             hard_stop = max(HS_MIN, min(HS_MAX, HS_MULT * sig))
+            used_wide_trail = False
             if w_total <= ST_W_THRESH and st.ema_mid > st.ema_slow and peak_gain >= ST_GAIN_HI:
                 # Exposure- & trend-aware wide trail for deep-profit single-asset breakouts
                 trail_stop = max(ST_MIN_HI, min(ST_MAX_HI, ST_MULT_HI * sig))
+                used_wide_trail = True
             elif peak_gain >= 0.050:
                 trail_stop = max(0.011, min(0.020, TR_HI * sig))
             elif peak_gain >= 0.025:
@@ -562,6 +670,16 @@ class Bot:
                 trail_stop = max(0.015, min(0.026, (TR_MID + 0.6) * sig))
             else:
                 trail_stop = max(HS_MIN + 0.002, min(HS_MAX, (HS_MULT + 0.2) * sig))
+
+            # Steep alt-basket rollover stop tightening (confirmed by held-asset EMA turn & r4 < 0;
+            # never overrides V3's deep-profit single-asset wide trail)
+            if not used_wide_trail and bm["ready"] > 0.5:
+                basket_rollover = (
+                    bm["r8"] < -max(0.009, 2.6 * bm["sig"])
+                    and bm["r4"] < -max(0.003, 1.1 * bm["sig"])
+                )
+                if basket_rollover and m["r4"] < 0.0 and st.ema_fast < st.ema_mid and peak_gain >= 0.012:
+                    trail_stop *= 0.55
 
             exit_now = False
             if gain_from_entry <= -hard_stop:
@@ -608,8 +726,8 @@ class Bot:
         if w_total > max_total - 0.20:
             return HOLD
 
-        # Rank filter: top-2 in broad rallies, #1 only in single-asset moves
-        if broad_confirm < 2 and rank > 0:
+        # Rank filter: top-2 only when >=2 individual assets confirm; #1 only on single-asset or basket-promoted moves
+        if raw_broad_confirm < 2 and rank > 0:
             return HOLD
         if rank > 1:
             return HOLD
@@ -629,26 +747,38 @@ class Bot:
         hi_tol_80 = max(0.005, 1.6 * m["sig"])
         hi_tol_96 = max(0.006, 1.8 * m["sig"])
 
-        # Mode A: Broad Cross-Asset Breakout (2+ assets confirming on 20-bar OLS trend)
+        # Curved/accelerating trend complement: allow slightly lower linear R^2 when 1H ER and 3H CLV are strong
+        r2_20_pass = m["r2_20"] >= (0.64 + pen_r2) or (
+            m["r2_20"] >= (0.54 + pen_r2) and m["er1h_5"] >= 0.68 and m["clv_1h"] >= 0.10
+        )
+        r2_36_pass = m["r2_36"] >= (0.68 + pen_r2) or (
+            m["r2_36"] >= (0.58 + pen_r2) and m["er1h_9"] >= 0.62 and m["clv_1h"] >= 0.10
+        )
+
+        # Basket-promoted broad entries require strong 3H close-near-high buying pressure
+        bb_clv_ok = (not basket_promoted) or (m["clv_1h"] >= 0.15)
+
+        # Mode A: Broad Cross-Asset Breakout (2+ assets confirming, or strict alt-basket promotion + 3H CLV)
         broad_breakout = (
             broad_confirm >= 2
+            and bb_clv_ok
             and m["ema_ok"] > 0.5
             and m["sl20"] > 0
             and m["z20"] >= (2.10 + pen_z)
-            and m["r2_20"] >= (0.64 + pen_r2)
+            and r2_20_pass
             and m["r20"] >= 0.015
             and m["r8"] >= 0.004
             and m["dist80"] <= hi_tol_80
             and m["dpos144"] >= 0.78
         )
 
-        # Mode B: High-Purity Persistent 36-Bar (9h) Linear Trend (catches single leaders & steady bulls)
+        # Mode B: High-Purity Persistent 36-Bar (9h) Linear/Curved Trend (single leaders & steady bulls)
         persistent_trend = (
             len(st.log_c) >= 37
             and m["ema_ok"] > 0.5
             and m["sl36"] > 0
             and m["z36"] >= (2.45 + pen_z)
-            and m["r2_36"] >= (0.68 + pen_r2)
+            and r2_36_pass
             and m["r36"] >= 0.022
             and m["r20"] >= 0.008
             and m["r8"] >= 0.002
@@ -662,11 +792,11 @@ class Bot:
                 return HOLD
             hard_stop = max(HS_MIN, min(HS_MAX, HS_MULT * sig))
             unit_risk = hard_stop + 0.006
-            rb = 0.0115 if broad_confirm >= 2 else 0.0085
-            prb = 0.020 if broad_confirm >= 2 else 0.011
+            rb = 0.0115 if raw_broad_confirm >= 2 else 0.0085
+            prb = 0.020 if raw_broad_confirm >= 2 else 0.011
 
             is_elite_single = (
-                broad_confirm < 2
+                raw_broad_confirm < 2
                 and len(st.log_c) >= 37
                 and m["r2_36"] >= ES_R2_MIN
                 and m["z36"] >= ES_Z36_MIN
