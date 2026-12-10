@@ -1,23 +1,33 @@
-"""BTC Ledger v2 robust deterministic trading bot (ETH, SOL, RAY vs BTC).
+"""BTC Ledger v3 asymmetric-upside deterministic trading bot (ETH, SOL, RAY vs BTC).
 
 Speaks agent-fun/btc-ledger/v1 newline-delimited JSON on stdin/stdout.
 Pure Python 3 standard library, zero randomness, exact integer ledger mirror.
 
-Key upgrades over v1 baseline (strictly causal, zero lookahead):
-- Multi-horizon OLS log-price trend ranking (20/36/48-bar R^2-weighted drift)
-  to select sustained leaders rather than short-term bounce noise.
-- Cushion-gated, correlation-aware position sizing: caps initial unproven exposure
-  to a single modest pilot (<=30% equity, 0.68x risk budget) and unlocks a second
-  correlated asset or larger sizing only once real equity cushion (>=1.0%) or a
-  seasoned profitable position (>=+1.6% held >=3 bars) is established.
-- Drawdown-aligned stops & profit-locking: volatility-scaled hard stop (4.6*sigma,
-  clamped 1.4%-2.8%), earlier 3-tier ratcheting trailing stop (activating at +1.6%,
-  +2.5%, +5.0% peak gain), and a breakeven lock once peak gain reaches +1.8%.
-- Late-window horizon cutoff (no new entries at or after step 262) to avoid
-  entering fee-dragged chop with truncated upside before forced close_all().
-- Triple-gap-safe compliance safeguard starting at step 284 (20% probe on lowest-
-  volatility asset, closed next bar) guaranteeing >= 1 filled trade in calm/bear
-  markets even under end-of-window missing candles.
+Key upgrades over v2 robust baseline (strictly causal, zero lookahead):
+1. Exposure- & trend-aware deep-profit trailing stop:
+   - Under Score = floor(Final_BTC * (1 - Worst_DD)), a routine 1.5%-2.5% pullback
+     on a modest single-asset position (total invested weight <= 45%) creates tiny
+     portfolio DD (~0.5%-0.9%), whereas tightening the trail to 1.1%-2.0% at +5%
+     gain prematurely exits +15%..+30% 72h alt breakouts.
+   - When total invested weight <= 45%, medium-term trend remains intact
+     (ema_mid > ema_slow), and peak_gain >= +4.0%, widen the trail to 4.8*sigma
+     (clamped 1.9%-3.8%) to ride genuine multi-day breakouts.
+   - When heavy correlated exposure (>45% across 2 assets) is open OR medium-term
+     trend breaks (ema_mid <= ema_slow), keep the tight 2.6*sigma peak-protecting
+     trail so peak-to-trough drawdown stays tightly bounded.
+2. Elite single-leader conviction sizing:
+   - When only one asset is trending (broad_confirm < 2, so total exposure stays
+     bounded to a single asset with no correlated-pair double-bet risk) AND its
+     36-bar (9h) OLS trend is exceptionally linear and strong (r2_36 >= 0.76,
+     z36 >= 2.7, zero consecutive losses, current DD < 0.5%), unlock 1.65x single-
+     asset risk budget up to a 44% single-position cap instead of throttling it
+     to a 20%-30% pilot.
+3. Preserves all v2 downside/tail protections unchanged:
+   - Multi-horizon OLS log-price trend ranking (20/36/48-bar R^2-weighted drift),
+   - Cushion-gated correlation-aware 2nd-asset unlocking,
+   - Volatility-scaled hard stop (4.6*sigma, 1.4%-2.8%) and breakeven lock (+1.8%),
+   - Late-window entry cutoff (step 262) and triple-gap-safe compliance safeguard
+     starting at step 284.
 """
 
 import json
@@ -37,6 +47,19 @@ HS_MIN = 0.014
 HS_MAX = 0.028
 TR_HI = 2.6
 TR_MID = 3.5
+
+# Asymmetric deep-profit trend-riding trail (active only when w_total <= 45% & ema_mid > ema_slow)
+ST_W_THRESH = 0.45
+ST_GAIN_HI = 0.040
+ST_MULT_HI = 4.8
+ST_MIN_HI = 0.019
+ST_MAX_HI = 0.038
+
+# Elite single-leader conviction sizing (active only on high-purity 36-bar single-asset trends)
+ES_R2_MIN = 0.76
+ES_Z36_MIN = 2.7
+ES_RB_MULT = 1.65
+ES_CAP = 44
 
 
 def value_pbtc(qty: int, price: int) -> int:
@@ -499,6 +522,7 @@ class Bot:
         sig = st.risk_sigma()
         dd = lm.current_drawdown()
         eq_gain = lm.equity() / float(START_PBTC) - 1.0
+        w_total = lm.total_invested_weight()
 
         # Cross-asset breadth & multi-horizon ranking
         all_scores: list[tuple[float, str]] = []
@@ -527,7 +551,10 @@ class Bot:
             bars_held = lm.step_idx - st.entry_step
 
             hard_stop = max(HS_MIN, min(HS_MAX, HS_MULT * sig))
-            if peak_gain >= 0.050:
+            if w_total <= ST_W_THRESH and st.ema_mid > st.ema_slow and peak_gain >= ST_GAIN_HI:
+                # Exposure- & trend-aware wide trail for deep-profit single-asset breakouts
+                trail_stop = max(ST_MIN_HI, min(ST_MAX_HI, ST_MULT_HI * sig))
+            elif peak_gain >= 0.050:
                 trail_stop = max(0.011, min(0.020, TR_HI * sig))
             elif peak_gain >= 0.025:
                 trail_stop = max(0.013, min(0.024, TR_MID * sig))
@@ -572,7 +599,6 @@ class Bot:
         if not has_cushion and lm.open_positions_count() >= 1:
             return HOLD
 
-        w_total = lm.total_invested_weight()
         if eq_gain >= 0.012 and broad_confirm >= 2:
             max_total = 0.90
         elif has_cushion:
@@ -638,6 +664,19 @@ class Bot:
             unit_risk = hard_stop + 0.006
             rb = 0.0115 if broad_confirm >= 2 else 0.0085
             prb = 0.020 if broad_confirm >= 2 else 0.011
+
+            is_elite_single = (
+                broad_confirm < 2
+                and len(st.log_c) >= 37
+                and m["r2_36"] >= ES_R2_MIN
+                and m["z36"] >= ES_Z36_MIN
+                and lm.consec_losses == 0
+                and dd < 0.005
+            )
+            if is_elite_single:
+                rb *= ES_RB_MULT
+                prb *= ES_RB_MULT
+
             if eq_gain >= 0.015:
                 rb *= 1.40
                 prb *= 1.40
@@ -652,7 +691,13 @@ class Bot:
             if risk_rem < 0.20 * unit_risk:
                 return HOLD
 
-            cap_single = 52 if has_cushion else 30
+            if has_cushion:
+                cap_single = 52
+            elif is_elite_single:
+                cap_single = ES_CAP
+            else:
+                cap_single = 30
+
             target_pct = int(math.floor((min(rb, risk_rem) / unit_risk) * 100))
             target_pct = max(20, min(cap_single, target_pct))
             room_pct = int(round((max_total - w_total) * 100))
