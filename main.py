@@ -1,17 +1,23 @@
-"""BTC Ledger v1 deterministic trading bot (ETH, SOL, RAY vs BTC).
+"""BTC Ledger v2 robust deterministic trading bot (ETH, SOL, RAY vs BTC).
 
 Speaks agent-fun/btc-ledger/v1 newline-delimited JSON on stdin/stdout.
-Pure Python 3.13 standard library, zero randomness, exact integer ledger mirror.
+Pure Python 3 standard library, zero randomness, exact integer ledger mirror.
 
-Strategy:
-- Exact integer LedgerMirror replicating sim/btc-ledger/ledger.ts accounting.
-- OLS log-price linear trend R^2 + drift z-score over 20-bar and 36-bar windows.
-- Hybrid MAD/RMS baseline volatility normalization (robust to breakout spikes
-  and accurate in persistent high-volatility chop).
-- Cross-asset breadth confirmation and relative-strength ranking.
-- Constant-drawdown-budget position sizing with consecutive-loss throttling.
-- Decoupled noise-proof initial stop and ratcheting peak-protection trailing stop.
-- Gap-safe end-of-window compliance safeguard guaranteeing >= 1 filled trade.
+Key upgrades over v1 baseline (strictly causal, zero lookahead):
+- Multi-horizon OLS log-price trend ranking (20/36/48-bar R^2-weighted drift)
+  to select sustained leaders rather than short-term bounce noise.
+- Cushion-gated, correlation-aware position sizing: caps initial unproven exposure
+  to a single modest pilot (<=30% equity, 0.68x risk budget) and unlocks a second
+  correlated asset or larger sizing only once real equity cushion (>=1.0%) or a
+  seasoned profitable position (>=+1.6% held >=3 bars) is established.
+- Drawdown-aligned stops & profit-locking: volatility-scaled hard stop (4.6*sigma,
+  clamped 1.4%-2.8%), earlier 3-tier ratcheting trailing stop (activating at +1.6%,
+  +2.5%, +5.0% peak gain), and a breakeven lock once peak gain reaches +1.8%.
+- Late-window horizon cutoff (no new entries at or after step 262) to avoid
+  entering fee-dragged chop with truncated upside before forced close_all().
+- Triple-gap-safe compliance safeguard starting at step 284 (20% probe on lowest-
+  volatility asset, closed next bar) guaranteeing >= 1 filled trade in calm/bear
+  markets even under end-of-window missing candles.
 """
 
 import json
@@ -25,6 +31,12 @@ FEE_BPS = 30
 BPS = 10_000
 STEP_MS = 15 * 60_000
 HOLD = {"action": "hold"}
+
+HS_MULT = 4.6
+HS_MIN = 0.014
+HS_MAX = 0.028
+TR_HI = 2.6
+TR_MID = 3.5
 
 
 def value_pbtc(qty: int, price: int) -> int:
@@ -204,6 +216,25 @@ class LedgerMirror:
         avail = self.btc - self.reserved_btc_curr() - self.reserved_btc_prev_unsettled()
         return max(0.0, 1.0 - avail / e)
 
+    def open_positions_count(self) -> int:
+        n = sum(1 for q in self.qty.values() if q > 0)
+        n += sum(1 for a, s, _, _ in self.pending_curr if s == "buy" and self.qty.get(a, 0) == 0)
+        return n
+
+    def has_strong_open(self, min_gain: float = 0.016, min_bars: int = 3) -> bool:
+        for a, q in self.qty.items():
+            if q > 0:
+                c = self.latest_close.get(a)
+                st = self.assets[a]
+                if (
+                    c is not None
+                    and st.entry_price > 0
+                    and (self.step_idx - st.entry_step) >= min_bars
+                    and (float(c) / st.entry_price - 1.0) >= min_gain
+                ):
+                    return True
+        return False
+
     def open_risk_budget_used(self) -> float:
         """Estimate worst-case stop-out drawdown risk across open and pending positions."""
         e = self.equity()
@@ -217,14 +248,14 @@ class LedgerMirror:
                     w = value_pbtc(q, c) / e
                     st = self.assets[a]
                     sig = st.risk_sigma()
-                    stop = max(0.016, min(0.036, 5.6 * sig))
+                    stop = max(HS_MIN, min(HS_MAX, HS_MULT * sig))
                     gain = (float(c) / st.entry_price - 1.0) if st.entry_price > 0 else 0.0
-                    eff_stop = max(0.012, stop - max(0.0, 0.35 * gain))
+                    eff_stop = max(0.010, stop - max(0.0, 0.45 * gain))
                     used += w * (eff_stop + 0.003)
         for a, side, amt, _ in self.pending_curr:
             if side == "buy":
                 sig = self.assets[a].risk_sigma() if a in self.assets else 0.004
-                stop = max(0.016, min(0.036, 5.6 * sig))
+                stop = max(HS_MIN, min(HS_MAX, HS_MULT * sig))
                 used += (amt / e) * (stop + 0.006)
         return used
 
@@ -328,15 +359,19 @@ class LedgerMirror:
 
 def compute_metrics(st: AssetState) -> dict[str, float]:
     n = len(st.log_c)
+    sig = st.entry_sigma(48)
     if n < 21:
         return {
             "score": -9.0,
             "z20": 0.0,
             "z36": 0.0,
+            "z48": 0.0,
             "r2_20": 0.0,
             "r2_36": 0.0,
+            "r2_48": 0.0,
             "sl20": 0.0,
             "sl36": 0.0,
+            "sl48": 0.0,
             "r4": 0.0,
             "r8": 0.0,
             "r20": 0.0,
@@ -345,9 +380,8 @@ def compute_metrics(st: AssetState) -> dict[str, float]:
             "dist96": 1.0,
             "dpos144": 0.0,
             "ema_ok": 0.0,
-            "sig": st.entry_sigma(48),
+            "sig": sig,
         }
-    sig = st.entry_sigma(48)
     r4 = st.ret_n(4)
     r8 = st.ret_n(8)
     r20 = st.ret_n(20)
@@ -363,6 +397,14 @@ def compute_metrics(st: AssetState) -> dict[str, float]:
         z36 = 0.0
         sl36, r2_36 = (0.0, 0.0)
 
+    if n >= 49:
+        r48 = st.ret_n(48)
+        z48 = r48 / (sig * math.sqrt(48.0))
+        sl48, r2_48 = ols_slope_r2(st.log_c[-49:])
+    else:
+        z48 = 0.0
+        sl48, r2_48 = (0.0, 0.0)
+
     dist80 = st.dist_from_high(min(80, n))
     dist96 = st.dist_from_high(min(96, n))
     dpos144 = st.donchian_pos(min(144, n))
@@ -370,17 +412,21 @@ def compute_metrics(st: AssetState) -> dict[str, float]:
 
     q20 = (z20 * r2_20) if sl20 > 0 else -1.0
     q36 = (z36 * r2_36) if sl36 > 0 else -1.0
-    score = max(q20, 1.12 * q36)
+    q48 = (z48 * r2_48) if sl48 > 0 else -1.0
+    score = max(q20, 1.12 * q36, 1.18 * q48)
     if ema_ok < 0.5:
         score -= 1.0
     return {
         "score": score,
         "z20": z20,
         "z36": z36,
+        "z48": z48,
         "r2_20": r2_20,
         "r2_36": r2_36,
+        "r2_48": r2_48,
         "sl20": sl20,
         "sl36": sl36,
+        "sl48": sl48,
         "r4": r4,
         "r8": r8,
         "r20": r20,
@@ -441,9 +487,10 @@ class Bot:
         if lm.compliance_entry == asset and q > 0:
             return lm.record_decision(asset, "sell", 100, cl)
 
-        if elapsed_steps >= 285 and lm.trades == 0 and not lm.pending_curr and not lm.pending_prev:
+        # Triple-gap-safe compliance entry starting at step 284 if zero trades filled
+        if elapsed_steps >= 284 and lm.trades == 0 and not lm.pending_curr and not lm.pending_prev:
             lowest_vol_asset = min(lm.assets.keys(), key=lambda a: lm.assets[a].risk_sigma())
-            if asset == lowest_vol_asset or elapsed_steps >= 286:
+            if asset == lowest_vol_asset or elapsed_steps >= 285:
                 if lm.max_affordable_buy_pct() >= 20:
                     lm.compliance_entry = asset
                     return lm.record_decision(asset, "buy", 20, cl)
@@ -453,7 +500,7 @@ class Bot:
         dd = lm.current_drawdown()
         eq_gain = lm.equity() / float(START_PBTC) - 1.0
 
-        # Cross-asset breadth & ranking
+        # Cross-asset breadth & multi-horizon ranking
         all_scores: list[tuple[float, str]] = []
         broad_confirm = 0
         for oa, ost in lm.assets.items():
@@ -479,19 +526,22 @@ class Bot:
             drop_from_peak = (1.0 - float(cl) / st.peak_close) if st.peak_close > 0 else 0.0
             bars_held = lm.step_idx - st.entry_step
 
-            # Decoupled stops: wide enough to avoid 15m whipsaw at entry, tighter once strong gain is banked
-            hard_stop = max(0.016, min(0.036, 5.6 * sig))
-            if peak_gain >= 0.055:
-                trail_stop = max(0.012, min(0.022, 3.0 * sig))
+            hard_stop = max(HS_MIN, min(HS_MAX, HS_MULT * sig))
+            if peak_gain >= 0.050:
+                trail_stop = max(0.011, min(0.020, TR_HI * sig))
             elif peak_gain >= 0.025:
-                trail_stop = max(0.015, min(0.025, 4.0 * sig))
+                trail_stop = max(0.013, min(0.024, TR_MID * sig))
+            elif peak_gain >= 0.016:
+                trail_stop = max(0.015, min(0.026, (TR_MID + 0.6) * sig))
             else:
-                trail_stop = max(0.018, min(0.036, 5.8 * sig))
+                trail_stop = max(HS_MIN + 0.002, min(HS_MAX, (HS_MULT + 0.2) * sig))
 
             exit_now = False
             if gain_from_entry <= -hard_stop:
                 exit_now = True
             elif drop_from_peak >= trail_stop:
+                exit_now = True
+            elif peak_gain >= 0.018 and gain_from_entry <= 0.002:
                 exit_now = True
             elif bars_held >= 12 and st.ema_fast < st.ema_mid and st.ema_mid < st.ema_slow and m["r20"] < -0.005:
                 exit_now = True
@@ -507,7 +557,7 @@ class Bot:
         # ---- ENTRY LOGIC ----
         if lm.step_idx < st.cooldown_until:
             return HOLD
-        if len(st.log_c) < 22 or elapsed_steps >= 274:
+        if len(st.log_c) < 22 or elapsed_steps >= 262:
             return HOLD
 
         # Strict drawdown & consecutive-loss throttle
@@ -517,8 +567,18 @@ class Bot:
             if not (broad_confirm >= 2 and m["z36"] >= 3.2 and m["r2_36"] >= 0.78):
                 return HOLD
 
+        # Cushion gate: never double-bet on correlated assets before proving live profit
+        has_cushion = (eq_gain >= 0.010) or lm.has_strong_open(0.016, 3)
+        if not has_cushion and lm.open_positions_count() >= 1:
+            return HOLD
+
         w_total = lm.total_invested_weight()
-        max_total = 0.85 if (eq_gain >= 0.010 and broad_confirm >= 2) else 0.65
+        if eq_gain >= 0.012 and broad_confirm >= 2:
+            max_total = 0.90
+        elif has_cushion:
+            max_total = 0.75
+        else:
+            max_total = 0.65
         if w_total > max_total - 0.20:
             return HOLD
 
@@ -574,13 +634,16 @@ class Bot:
             max_pct = lm.max_affordable_buy_pct()
             if max_pct < 20:
                 return HOLD
-            hard_stop = max(0.016, min(0.036, 5.6 * sig))
+            hard_stop = max(HS_MIN, min(HS_MAX, HS_MULT * sig))
             unit_risk = hard_stop + 0.006
             rb = 0.0115 if broad_confirm >= 2 else 0.0085
             prb = 0.020 if broad_confirm >= 2 else 0.011
             if eq_gain >= 0.015:
-                rb *= 1.25
-                prb *= 1.25
+                rb *= 1.40
+                prb *= 1.40
+            elif not has_cushion:
+                rb *= 0.68
+                prb *= 0.68
             if lm.consec_losses >= 1 or dd >= 0.008:
                 rb *= 0.70
                 prb *= 0.70
@@ -589,8 +652,9 @@ class Bot:
             if risk_rem < 0.20 * unit_risk:
                 return HOLD
 
+            cap_single = 52 if has_cushion else 30
             target_pct = int(math.floor((min(rb, risk_rem) / unit_risk) * 100))
-            target_pct = max(20, min(50, target_pct))
+            target_pct = max(20, min(cap_single, target_pct))
             room_pct = int(round((max_total - w_total) * 100))
             buy_pct = min(max_pct, target_pct, room_pct)
             if buy_pct >= 20:
